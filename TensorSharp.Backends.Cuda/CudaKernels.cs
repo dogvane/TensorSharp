@@ -74,6 +74,12 @@ namespace TensorSharp.Cuda
         private readonly IntPtr quantizeQ81RowsF32;
         private readonly IntPtr qkNormRopeNeoxF32;
         private readonly IntPtr qwen35GdnFusedF32;
+        private readonly IntPtr im2colF32;
+        private readonly IntPtr interpolateNearestF32;
+        private readonly IntPtr qkNormRope3axisF32;
+        private readonly IntPtr groupNormF32;
+        private readonly IntPtr vaeMidAttentionF32;
+        private readonly IntPtr vaeMidAttentionNchwF32;
 
         // q8_1 block = half d + half s + 32 int8 = 36 bytes (matches ts_block_q8_1).
         public const int Q81BlockBytes = 36;
@@ -151,6 +157,12 @@ namespace TensorSharp.Cuda
             quantGetRowsF32 = module.GetFunction("ts_quant_get_rows_f32");
             qkNormRopeNeoxF32 = module.GetFunction("ts_qk_norm_rope_neox_f32");
             qwen35GdnFusedF32 = module.GetFunction("ts_qwen35_gdn_fused_f32");
+            im2colF32 = module.GetFunction("ts_im2col_f32");
+            interpolateNearestF32 = module.GetFunction("ts_interpolate_nearest_f32");
+            qkNormRope3axisF32 = module.GetFunction("ts_qk_norm_rope_3axis_f32");
+            groupNormF32 = module.GetFunction("ts_groupnorm_f32");
+            vaeMidAttentionF32 = module.GetFunction("ts_vae_mid_attention_f32");
+            vaeMidAttentionNchwF32 = module.GetFunction("ts_vae_mid_attention_nchw_f32");
         }
 
         public static CudaKernels TryCreate()
@@ -1555,6 +1567,100 @@ namespace TensorSharp.Cuda
             int indicesAreInt32Arg = indicesAreInt32;
             void** args = stackalloc void*[] { &weightsArg, &indicesArg, &outputArg, &typeArg, &colsArg, &rowsArg, &indicesAreInt32Arg };
             Launch(quantGetRowsF32, (uint)rows, 1, 1, BlockSize, 1, 1, 0, stream, args);
+        }
+
+        // im2col: finput[n, (c*kH+kh)*kW+kw, oh*OW+ow] = input[n,c, oh*dH-padH+kh, ow*dW-padW+kw] (0 in padding).
+        public void LaunchIm2colF32(IntPtr input, IntPtr finput,
+            int N, int C, int IH, int IW, int OH, int OW, int kH, int kW, int dH, int dW, int padH, int padW,
+            IntPtr stream)
+        {
+            IntPtr inputArg = input, finputArg = finput;
+            int NArg = N, CArg = C, IHArg = IH, IWArg = IW, OHArg = OH, OWArg = OW;
+            int kHArg = kH, kWArg = kW, dHArg = dH, dWArg = dW, padHArg = padH, padWArg = padW;
+            void** args = stackalloc void*[] { &inputArg, &finputArg, &NArg, &CArg, &IHArg, &IWArg, &OHArg, &OWArg, &kHArg, &kWArg, &dHArg, &dWArg, &padHArg, &padWArg };
+            long total = (long)N * C * kH * kW * OH * OW;
+            Launch(im2colF32, GridLong(total), 1, 1, BlockSize, 1, 1, 0, stream, args);
+        }
+
+        // nearest-neighbor 2x... upsample (NCHW)
+        public void LaunchInterpolateNearestF32(IntPtr src, IntPtr dst, int N, int C, int IH, int IW, int scaleH, int scaleW, IntPtr stream)
+        {
+            IntPtr srcArg = src, dstArg = dst;
+            int NArg = N, CArg = C, IHArg = IH, IWArg = IW, scaleHArg = scaleH, scaleWArg = scaleW;
+            void** args = stackalloc void*[] { &srcArg, &dstArg, &NArg, &CArg, &IHArg, &IWArg, &scaleHArg, &scaleWArg };
+            long total = (long)N * C * (IH * scaleH) * (IW * scaleW);
+            Launch(interpolateNearestF32, GridLong(total), 1, 1, BlockSize, 1, 1, 0, stream, args);
+        }
+
+        // Fused per-head Q/K RMSNorm + 3-axis gathered RoPE, in-place on qkv [N, heads, headDim].
+        public void LaunchQkNormRope3axisF32(
+            IntPtr qkv, IntPtr weight,
+            IntPtr cos0, IntPtr sin0, int len0,
+            IntPtr cos1, IntPtr sin1, int len1,
+            IntPtr cos2, IntPtr sin2, int len2,
+            IntPtr posIds,
+            int N, int heads, int headDim, float eps,
+            IntPtr stream)
+        {
+            IntPtr qkvArg = qkv, weightArg = weight;
+            IntPtr cos0Arg = cos0, sin0Arg = sin0; int len0Arg = len0;
+            IntPtr cos1Arg = cos1, sin1Arg = sin1; int len1Arg = len1;
+            IntPtr cos2Arg = cos2, sin2Arg = sin2; int len2Arg = len2;
+            IntPtr posIdsArg = posIds;
+            int NArg = N, headsArg = heads, headDimArg = headDim; float epsArg = eps;
+            void** args = stackalloc void*[] {
+                &qkvArg, &weightArg,
+                &cos0Arg, &sin0Arg, &len0Arg,
+                &cos1Arg, &sin1Arg, &len1Arg,
+                &cos2Arg, &sin2Arg, &len2Arg,
+                &posIdsArg,
+                &NArg, &headsArg, &headDimArg, &epsArg };
+            int total = N * heads;
+            Launch(qkNormRope3axisF32, GridLong(total), 1, 1, BlockSize, 1, 1, 0, stream, args);
+        }
+
+        // GroupNorm over NCHW [N,C,H,W], gamma/beta [C]. One block per (n, group).
+        public void LaunchGroupNormF32(IntPtr input, IntPtr output, IntPtr gamma, IntPtr beta,
+            int N, int C, int H, int W, int groups, float eps, IntPtr stream)
+        {
+            IntPtr inputArg = input, outputArg = output, gammaArg = gamma, betaArg = beta;
+            int NArg = N, CArg = C, HArg = H, WArg = W, groupsArg = groups; float epsArg = eps;
+            void** args = stackalloc void*[] { &inputArg, &outputArg, &gammaArg, &betaArg, &NArg, &CArg, &HArg, &WArg, &groupsArg, &epsArg };
+            // kernel uses statically-allocated __shared__ double sdata[1024]; block 512 threads.
+            Launch(groupNormF32, (uint)(N * groups), 1, 1, 512, 1, 1, 0, stream, args);
+        }
+
+        // Flash-attention single-head SDPA for VAE mid-block, no seqK cap.
+        // One block per (batch, q_pos); blockDim.x = dim. Q/K/V/output: [batch, seq, dim].
+        public void LaunchVaeMidAttentionF32(IntPtr query, IntPtr key, IntPtr value, IntPtr output,
+            int batch, int seq, int dim, float scale, IntPtr stream)
+        {
+            IntPtr qArg = query, kArg = key, vArg = value, oArg = output;
+            int bArg = batch, sArg = seq, dArg = dim; float scArg = scale;
+            void** args = stackalloc void*[] { &qArg, &kArg, &vArg, &oArg, &bArg, &sArg, &dArg, &scArg };
+            const int Bc = 8;
+            // shared: scores[Bc] + Ks[Bc*dim] + Vs[Bc*dim] + m + l
+            uint sharedBytes = (uint)((Bc + 2 * Bc * dim + 2) * sizeof(float));
+            Launch(vaeMidAttentionF32, (uint)(batch * seq), 1, 1, dim, 1, 1, sharedBytes, stream, args);
+        }
+
+        // NCHW-native flash-attention single-head SDPA for VAE mid-block. Q/K/V/out: [B,C,H,W].
+        public void LaunchVaeMidAttentionNchwF32(IntPtr query, IntPtr key, IntPtr value, IntPtr output,
+            int batch, int C, int H, int W, float scale, IntPtr stream)
+        {
+            IntPtr qArg = query, kArg = key, vArg = value, oArg = output;
+            int bArg = batch, cArg = C, hArg = H, wArg = W; float scArg = scale;
+            void** args = stackalloc void*[] { &qArg, &kArg, &vArg, &oArg, &bArg, &cArg, &hArg, &wArg, &scArg };
+            const int Bc = 8;
+            uint sharedBytes = (uint)((Bc + 2 * Bc * C + 2) * sizeof(float));
+            Launch(vaeMidAttentionNchwF32, (uint)(batch * H * W), 1, 1, C, 1, 1, sharedBytes, stream, args);
+        }
+
+        private static uint GridLong(long count)
+        {
+            long g = (count + BlockSize - 1) / BlockSize;
+            if (g > 0xFFFFFFFFL) g = 0xFFFFFFFFL;
+            return (uint)Math.Max(1, g);
         }
 
         public void Dispose()

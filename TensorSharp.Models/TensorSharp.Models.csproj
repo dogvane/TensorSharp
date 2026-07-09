@@ -12,6 +12,7 @@
     <InternalsVisibleTo Include="InferenceWeb.Tests" />
     <InternalsVisibleTo Include="QwenImageEditBench" />
     <InternalsVisibleTo Include="CpuQuantBench" />
+    <InternalsVisibleTo Include="ZImageBench" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\TensorSharp.Core\TensorSharp.Core.csproj" />

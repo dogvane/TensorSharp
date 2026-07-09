@@ -358,6 +358,44 @@ namespace TensorSharp.Models
             return 2048;
         }
 
+        /// <summary>
+        /// Run the trunk as a TEXT ENCODER and return the second-to-last layer's hidden states
+        /// (transformers <c>output_hidden_states[-2]</c>) as a row-major <c>[seq, hidden]</c> float array.
+        /// Used by Z-Image as its text encoder (<c>cap_feat_dim == HiddenSize == 2560</c> for Qwen3-4B).
+        /// Single non-incremental prefill (startPos=0, fresh KV cache); causal attention, no padding mask.
+        /// </summary>
+        public float[] EncodeHidden(int[] tokens)
+        {
+            if (tokens == null || tokens.Length == 0)
+                return Array.Empty<float>();
+
+            ResetKVCache();
+            int seqLen = tokens.Length;
+            int startPos = 0;
+            EnsureCacheCapacity(seqLen);
+            EnsureKvCacheHostSynchronized();
+
+            Tensor hidden = Embedding(tokens);
+            // run layers 0..NumLayers-2 (the [-2] hidden = output of block NumLayers-2)
+            int lastLayer = Config.NumLayers - 2;
+            for (int layer = 0; layer <= lastLayer; layer++)
+            {
+                Tensor next = TransformerBlock(hidden, layer, seqLen, startPos);
+                if (!ReferenceEquals(next, hidden)) hidden.Dispose();
+                hidden = next;
+                if (_backend == BackendType.Mlx && (layer + 1) % MlxEvalEveryNLayers == 0
+                    && layer != lastLayer && hidden != null)
+                {
+                    MlxFusedOps.TryAsyncEvaluate(hidden);
+                }
+            }
+            // hidden is now hidden_states[-2]; do NOT run output_norm / LM head.
+            float[] result = TensorToFloatArray(hidden);
+            hidden.Dispose();
+            ResetKVCache();
+            return result;
+        }
+
         public override float[] ForwardRefill(int[] tokens)
         {
             if (tokens == null || tokens.Length <= 1)

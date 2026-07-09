@@ -3840,3 +3840,394 @@ extern "C" __global__ void ts_quant_get_rows_f32(
     for (int col = threadIdx.x; col < cols; col += blockDim.x)
         out_row[col] = qvalue_at(w_row, type, col);
 }
+
+// =====================================================================================
+// im2col for 2D convolution (NCHW). One thread per output column element.
+// Writes finput[n, (c*kH+kh)*kW+kw, oh*OW+ow] = input[n, c, oh*dH - padH + kh, ow*dW - padW + kw]
+// (0 when the source falls in padding). Channel-major kernel index matches weight[outCh, C*kH*kW] @ finput.
+// total = N * (C*kH*kW) * (OH*OW).
+extern "C" __global__ void ts_im2col_f32(
+    const float* input, float* finput,
+    int N, int C, int IH, int IW, int OH, int OW,
+    int kH, int kW, int dH, int dW, int padH, int padW)
+{
+    int kk_span = C * kH * kW;
+    int col_span = OH * OW;
+    long total = (long)N * kk_span * col_span;
+
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    int kk = (int)(idx / col_span);
+    int col = (int)(idx - (long)kk * col_span);
+    int n = kk / kk_span;
+    int kkInSample = kk - n * kk_span;
+    int c = kkInSample / (kH * kW);
+    int rem = kkInSample - c * (kH * kW);
+    int kh = rem / kW;
+    int kw = rem - kh * kW;
+
+    int oh = col / OW;
+    int ow = col - oh * OW;
+
+    int ih = oh * dH - padH + kh;
+    int iw = ow * dW - padW + kw;
+
+    float v = 0.0f;
+    if ((unsigned)ih < (unsigned)IH && (unsigned)iw < (unsigned)IW)
+    {
+        const float* inSample = input + (size_t)n * C * IH * IW;
+        v = inSample[((size_t)c * IH + ih) * IW + iw];
+    }
+    finput[idx] = v;
+}
+
+// Nearest-neighbor 2D upsample (NCHW) by integer factors scaleH/scaleW along H and W.
+// total = N * C * (IH*scaleH) * (IW*scaleW).
+extern "C" __global__ void ts_interpolate_nearest_f32(
+    const float* src, float* dst,
+    int N, int C, int IH, int IW, int scaleH, int scaleW)
+{
+    int OH = IH * scaleH;
+    int OW = IW * scaleW;
+    long total = (long)N * C * OH * OW;
+
+    long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    long sample = (long)C * IH * IW;
+    long outSample = (long)C * OH * OW;
+    int n = (int)(idx / outSample);
+    long remN = idx - (long)n * outSample;
+    int c = (int)(remN / ((long)OH * OW));
+    long remC = remN - (long)c * OH * OW;
+    int oy = (int)(remC / OW);
+    int ox = (int)(remC - (long)oy * OW);
+
+    int iy = oy / scaleH;
+    int ix = ox / scaleW;
+
+    const float* inSample = src + (size_t)n * sample;
+    dst[idx] = inSample[((size_t)c * IH + iy) * IW + ix];
+}
+
+// =====================================================================================
+// Fused per-head Q/K RMSNorm + 3-axis gathered RoPE (Z-Image DiT). In-place on qkv [N, heads, headDim].
+// One thread per (token, head). RMSNorm over headDim (eps), then interleave-pair RoPE: for each
+// complex pair (hd[2j], hd[2j+1]) gather cos/sin by which of the 3 spatial axes j falls in
+// (half-widths 16/24/24) and the token's [posAxis0, posAxis1, posAxis2] id, then rotate.
+//   j in [0,16)    -> axis 0 table (len0 * 16)
+//   j in [16,40)   -> axis 1 table (len1 * 24)
+//   j in [40,64)   -> axis 2 table (len2 * 24)   (headDim=128 assumed; halfTotal=64)
+extern "C" __global__ void ts_qk_norm_rope_3axis_f32(
+    float* qkv,
+    const float* weight,
+    const float* cos0, const float* sin0, int len0,
+    const float* cos1, const float* sin1, int len1,
+    const float* cos2, const float* sin2, int len2,
+    const int* posIds,
+    int N, int heads, int headDim, float eps)
+{
+    const int half0 = 16, half1 = 24, half2 = 24;     // axisDims/2 for [32,48,48]
+    int total = N * heads;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    int t = idx / heads;
+    int h = idx - t * heads;
+    float* hd = qkv + ((size_t)t * heads + h) * headDim;
+
+    // ---- per-head RMSNorm over headDim ----
+    float sqsum = 0.0f;
+    for (int d = 0; d < headDim; d++) sqsum += hd[d] * hd[d];
+    float invrms = rsqrtf(sqsum / (float)headDim + eps);
+    for (int d = 0; d < headDim; d++) hd[d] = hd[d] * invrms * weight[d];
+
+    // ---- 3-axis gathered RoPE (interleave pairs) ----
+    int p0 = posIds[t * 3 + 0]; if (p0 < 0) p0 = 0; else if (p0 >= len0) p0 = len0 - 1;
+    int p1 = posIds[t * 3 + 1]; if (p1 < 0) p1 = 0; else if (p1 >= len1) p1 = len1 - 1;
+    int p2 = posIds[t * 3 + 2]; if (p2 < 0) p2 = 0; else if (p2 >= len2) p2 = len2 - 1;
+
+    const int halfTotal = headDim / 2;   // 64
+    for (int j = 0; j < halfTotal; j++)
+    {
+        float c, s;
+        if (j < half0)
+        {
+            c = cos0[(size_t)p0 * half0 + j];
+            s = sin0[(size_t)p0 * half0 + j];
+        }
+        else if (j < half0 + half1)
+        {
+            int k = j - half0;
+            c = cos1[(size_t)p1 * half1 + k];
+            s = sin1[(size_t)p1 * half1 + k];
+        }
+        else
+        {
+            int k = j - half0 - half1;
+            c = cos2[(size_t)p2 * half2 + k];
+            s = sin2[(size_t)p2 * half2 + k];
+        }
+        float re = hd[2 * j], im = hd[2 * j + 1];
+        hd[2 * j]     = re * c - im * s;
+        hd[2 * j + 1] = re * s + im * c;
+    }
+}
+
+// =====================================================================================
+// GroupNorm (NCHW). One block per (n, group). Block reduces mean/var over the group's
+// (C/G * H * W) elements, then normalizes with affine gamma/beta [C]. eps for var.
+// groupCh = C/G must divide C. total blocks = N * groups.
+extern "C" __global__ void ts_groupnorm_f32(
+    const float* input, float* output,
+    const float* gamma, const float* beta,
+    int N, int C, int H, int W, int groups, float eps)
+{
+    int ng = blockIdx.x;
+    if (ng >= N * groups) return;
+    int n = ng / groups;
+    int g = ng - n * groups;
+    int groupCh = C / groups;
+    int spatial = H * W;
+    long groupElems = (long)groupCh * spatial;
+    long groupOffset = ((long)n * C + (long)g * groupCh) * spatial;
+
+    const float* inG = input + groupOffset;
+    float* outG = output + groupOffset;
+
+    // mean
+    double sum = 0.0;
+    for (long i = threadIdx.x; i < groupElems; i += blockDim.x)
+        sum += (double)inG[i];
+    // block reduce (double) — use shared mem
+    __shared__ double sdata[1024];
+    sdata[threadIdx.x] = sum;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1)
+    {
+        if (threadIdx.x < s) sdata[threadIdx.x] += sdata[threadIdx.x + s];
+        __syncthreads();
+    }
+    double mean = sdata[0] / (double)groupElems;
+    __syncthreads();
+
+    // var
+    double varSum = 0.0;
+    for (long i = threadIdx.x; i < groupElems; i += blockDim.x)
+    {
+        double d = (double)inG[i] - mean;
+        varSum += d * d;
+    }
+    sdata[threadIdx.x] = varSum;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1)
+    {
+        if (threadIdx.x < s) sdata[threadIdx.x] += sdata[threadIdx.x + s];
+        __syncthreads();
+    }
+    double inv = 1.0 / sqrt(sdata[0] / (double)groupElems + (double)eps);
+
+    // normalize + affine
+    for (int c = 0; c < groupCh; c++)
+    {
+        int cIdx = g * groupCh + c;
+        float gm = gamma[cIdx], be = beta[cIdx];
+        const float* inCh = inG + (long)c * spatial;
+        float* outCh = outG + (long)c * spatial;
+        for (int s = threadIdx.x; s < spatial; s += blockDim.x)
+            outCh[s] = (float)(((double)inCh[s] - mean) * inv * (double)gm + (double)be);
+    }
+}
+
+// =====================================================================================
+// Flash-attention-style single-head SDPA for VAE mid-block, no seqK cap.
+// One block per (batch, q_pos). blockDim.x == dim (each thread owns output element d).
+// Iterates K/V in blocks of Bc, online-softmax updating per-thread acc[d] + shared m, l.
+// Q/K/V: [batch, seq, dim]. Output: [batch, seq, dim]. No mask (mid-block is unmasked).
+extern "C" __global__ void ts_vae_mid_attention_f32(
+    const float* query, const float* key, const float* value, float* output,
+    int batch, int seq, int dim, float scale)
+{
+    const int Bc = 8;
+    int bq = blockIdx.x;          // (batch, q_pos) flat
+    if (bq >= batch * seq) return;
+    int b = bq / seq;
+    int q_pos = bq - b * seq;
+    int d = threadIdx.x;          // one thread per output dim element (dim == blockDim.x)
+    if (d >= dim) return;
+
+    const float* q = query + ((size_t)b * seq + q_pos) * dim + d;
+
+    extern __shared__ float smem[];   // [Bc] scores + [Bc*dim] Ks + [Bc*dim] Vs + [2] m,l
+    float* scores = smem;             // [Bc]
+    float* Ks = scores + Bc;          // [Bc, dim]  (only threadIdx.x==0..Bc-1 write their row)
+    float* Vs = Ks + (size_t)Bc * dim;
+    float* mShared = Vs + (size_t)Bc * dim;   // [1]
+    float* lShared = mShared + 1;             // [1]
+
+    float acc = 0.0f;
+    float mPrev = -FLT_MAX;
+    if (d == 0) { *mShared = -FLT_MAX; *lShared = 0.0f; }
+    __syncthreads();
+
+    float qv = *q;
+    for (int kBase = 0; kBase < seq; kBase += Bc)
+    {
+        int kEnd = kBase + Bc; if (kEnd > seq) kEnd = seq;
+        int nK = kEnd - kBase;
+
+        // load K block [nK, dim] and V block [nK, dim] into shared (collaborative over dim & nK)
+        for (int kk = 0; kk < nK; kk++)
+        {
+            const float* krow = key + ((size_t)b * seq + (kBase + kk)) * dim + d;
+            Ks[(size_t)kk * dim + d] = *krow;
+            const float* vrow = value + ((size_t)b * seq + (kBase + kk)) * dim + d;
+            Vs[(size_t)kk * dim + d] = *vrow;
+        }
+        __syncthreads();
+
+        // scores[kk] = (sum_d q[d]*Ks[kk][d]) * scale. Each thread d holds qv=q[d]; partial = qv*Ks[kk][d],
+        // then block_reduce across the dim threads gives the full dot.
+        for (int kk = 0; kk < nK; kk++)
+        {
+            float partial = qv * Ks[(size_t)kk * dim + d];
+            float dot = block_reduce_sum(partial);
+            if (d == 0) scores[kk] = dot * scale;
+        }
+        __syncthreads();
+
+        // online softmax: row max over scores[0..nK), update m
+        if (d == 0)
+        {
+            float mCur = *mShared;
+            for (int kk = 0; kk < nK; kk++) if (scores[kk] > mCur) mCur = scores[kk];
+            *mShared = mCur;
+        }
+        __syncthreads();
+        float mNew = *mShared;
+
+        // rescale running acc & l by exp(mPrev - mNew); add this block's contribution
+        float scaleOld = expf(mPrev - mNew);
+        acc *= scaleOld;
+        if (d == 0)
+        {
+            float lCur = *lShared * scaleOld;
+            for (int kk = 0; kk < nK; kk++)
+            {
+                float p = expf(scores[kk] - mNew);
+                scores[kk] = p;     // reuse scores[] to hold p
+                lCur += p;
+            }
+            *lShared = lCur;
+        }
+        __syncthreads();
+        mPrev = mNew;
+
+        // acc += sum_kk p[kk] * Vs[kk][d]
+        for (int kk = 0; kk < nK; kk++)
+            acc += scores[kk] * Vs[(size_t)kk * dim + d];
+        __syncthreads();
+    }
+
+    // normalize
+    float lFinal = *lShared;
+    float outv = (lFinal > 0.0f) ? (acc / lFinal) : 0.0f;
+    output[((size_t)b * seq + q_pos) * dim + d] = outv;
+}
+
+// =====================================================================================
+// NCHW-native flash-attention single-head SDPA for VAE mid-block. Skips the two host
+// NCHW<->NHWC transposes: Q/K/V/output are [B,C,H,W] directly. One block per (batch, hw_pos);
+// blockDim.x == C (each thread owns output channel c). seq = H*W, dim = C. Online softmax, no mask.
+extern "C" __global__ void ts_vae_mid_attention_nchw_f32(
+    const float* query, const float* key, const float* value, float* output,
+    int batch, int C, int H, int W, float scale)
+{
+    const int Bc = 8;
+    int seq = H * W;
+    int bq = blockIdx.x;
+    if (bq >= batch * seq) return;
+    int b = bq / seq;
+    int hw = bq - b * seq;
+    int hPos = hw / W;
+    int wPos = hw - hPos * W;
+    int c = threadIdx.x;
+    if (c >= C) return;
+
+    // element index helpers (NCHW): x[b, c, h, w] at ((b*C + c)*H + h)*W + w
+    #define QAT(bb,cc,hh,ww) (size_t)(((bb)*(size_t)C + (cc))*(size_t)H + (hh))*(size_t)W + (ww)
+
+    extern __shared__ float smem[];
+    float* scores = smem;             // [Bc]
+    float* Ks = scores + Bc;          // [Bc, C]  (only threadIdx.x==0..Bc-1 write their row)
+    float* Vs = Ks + (size_t)Bc * C;
+    float* mShared = Vs + (size_t)Bc * C;   // [1]
+    float* lShared = mShared + 1;            // [1]
+
+    float qv = query[QAT(b, c, hPos, wPos)];
+
+    float acc = 0.0f;
+    float mPrev = -FLT_MAX;
+    if (c == 0) { *mShared = -FLT_MAX; *lShared = 0.0f; }
+    __syncthreads();
+
+    for (int kBase = 0; kBase < seq; kBase += Bc)
+    {
+        int kEnd = kBase + Bc; if (kEnd > seq) kEnd = seq;
+        int nK = kEnd - kBase;
+
+        // load K/V block [nK, C] for this batch at the nK spatial positions into shared.
+        for (int kk = 0; kk < nK; kk++)
+        {
+            int hp = (kBase + kk) / W;
+            int wp = (kBase + kk) - hp * W;
+            Ks[(size_t)kk * C + c] = key[QAT(b, c, hp, wp)];
+            Vs[(size_t)kk * C + c] = value[QAT(b, c, hp, wp)];
+        }
+        __syncthreads();
+
+        // scores[kk] = (sum_c q[c]*Ks[kk][c]) * scale via block_reduce over the C threads
+        for (int kk = 0; kk < nK; kk++)
+        {
+            float partial = qv * Ks[(size_t)kk * C + c];
+            float dot = block_reduce_sum(partial);
+            if (c == 0) scores[kk] = dot * scale;
+        }
+        __syncthreads();
+
+        if (c == 0)
+        {
+            float mCur = *mShared;
+            for (int kk = 0; kk < nK; kk++) if (scores[kk] > mCur) mCur = scores[kk];
+            *mShared = mCur;
+        }
+        __syncthreads();
+        float mNew = *mShared;
+
+        float scaleOld = expf(mPrev - mNew);
+        acc *= scaleOld;
+        if (c == 0)
+        {
+            float lCur = *lShared * scaleOld;
+            for (int kk = 0; kk < nK; kk++)
+            {
+                float p = expf(scores[kk] - mNew);
+                scores[kk] = p;
+                lCur += p;
+            }
+            *lShared = lCur;
+        }
+        __syncthreads();
+        mPrev = mNew;
+
+        for (int kk = 0; kk < nK; kk++)
+            acc += scores[kk] * Vs[(size_t)kk * C + c];
+        __syncthreads();
+    }
+
+    float lFinal = *lShared;
+    float outv = (lFinal > 0.0f) ? (acc / lFinal) : 0.0f;
+    output[QAT(b, c, hPos, wPos)] = outv;
+    #undef QAT
+}

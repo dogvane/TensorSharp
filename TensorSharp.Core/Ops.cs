@@ -347,5 +347,44 @@ namespace TensorSharp
         public static void RandomLogNormal(Tensor result, RandomGenerator seedSource, float mean, float stdv) { OpRegistry.Invoke("random_lognormal", result, GetSeed(seedSource), mean, stdv); }
         public static void RandomGeometric(Tensor result, RandomGenerator seedSource, float p) { OpRegistry.Invoke("random_geometric", result, GetSeed(seedSource), p); }
         public static void RandomBernoulli(Tensor result, RandomGenerator seedSource, float p) { OpRegistry.Invoke("random_bernoulli", result, GetSeed(seedSource), p); }
+
+        /// <summary>
+        /// 2D convolution (NCHW input/weight/output), following PyTorch conv2d parameters.
+        /// weight shape [outCh, inCh/groups, kH, kW], optional bias [outCh].
+        /// Implemented as <see cref="Im2col"/> + <see cref="Addmm"/> (im2col → GEMM).
+        /// </summary>
+        public static Tensor Conv2d(
+            Tensor result,
+            Tensor input,
+            Tensor weight,
+            Tensor bias,
+            int strideH = 1,
+            int strideW = 1,
+            int padH = 0,
+            int padW = 0,
+            int dilationH = 1,
+            int dilationW = 1,
+            int groups = 1)
+            => (Tensor)OpRegistry.Invoke("conv2d", result, input, weight, bias, strideH, strideW, padH, padW, dilationH, dilationW, groups);
+
+        /// <summary>
+        /// Image-to-column (im2col) for 2D convolution. NCHW input → output column matrix
+        /// [N, inCh*kH*kW, OH*OW] where OH=(IH+2*pH-kH)/dH+1, OW=(IW+2*pW-kW)/dW+1. Padding regions
+        /// become 0. Convolution = <c>addmm(weight[outCh, inCh*kH*kW], im2col(input))</c>.
+        /// </summary>
+        public static Tensor Im2col(Tensor result, Tensor input, int kH, int kW, int dH, int dW, int pH, int pW)
+            => (Tensor)OpRegistry.Invoke("im2col", result, input, kH, kW, dH, dW, pH, pW);
+
+        /// <summary>
+        /// Nearest-neighbor 2D upsample along H and W (NCHW). scaleH/scaleW are integer upsample factors.
+        /// </summary>
+        public static Tensor InterpolateNearest(Tensor result, Tensor src, int scaleH, int scaleW)
+            => (Tensor)OpRegistry.Invoke("interpolate_nearest", result, src, scaleH, scaleW);
+
+        /// <summary>
+        /// GroupNorm over NCHW. gamma/beta are [C] (numChannels). groups divides C. eps added to var.
+        /// </summary>
+        public static Tensor GroupNorm(Tensor result, Tensor src, Tensor gamma, Tensor beta, int groups, float eps)
+            => (Tensor)OpRegistry.Invoke("groupnorm", result, src, gamma, beta, groups, eps);
     }
 }

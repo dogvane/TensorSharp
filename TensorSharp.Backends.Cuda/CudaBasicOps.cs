@@ -538,5 +538,104 @@ namespace TensorSharp.Cuda
         {
             return CudaCpuFallback.InvokeTensor(opName, result, result, src, dimension);
         }
+
+        // im2col: NCHW -> [N, C*kH*kW, OH*OW]. Native kernel; CPU fallback on shape/contiguity miss.
+        [RegisterOpStorageType("im2col", typeof(CudaStorage))]
+        public static Tensor Im2col(Tensor result, Tensor input, int kH, int kW, int dH, int dW, int pH, int pW)
+        {
+            if (input.DimensionCount != 4)
+                throw new InvalidOperationException("im2col expects 4D input (NCHW)");
+
+            int N = (int)input.Sizes[0];
+            int C = (int)input.Sizes[1];
+            int IH = (int)input.Sizes[2];
+            int IW = (int)input.Sizes[3];
+            int OH = (IH + 2 * pH - kH) / dH + 1;
+            int OW = (IW + 2 * pW - kW) / dW + 1;
+            Tensor writeTarget = TensorResultBuilder.GetWriteTarget(result, input, true, N, C * kH * kW, OH * OW);
+            if (CudaKernelOps.TryIm2col(writeTarget, input, kH, kW, dH, dW, pH, pW))
+                return writeTarget;
+
+            return CudaCpuFallback.InvokeTensor("im2col", writeTarget, writeTarget, input, kH, kW, dH, dW, pH, pW);
+        }
+
+        // conv2d = im2col(kernel) + addmm(cuBLAS) + bias. Per-sample GEMM over the column matrix.
+        [RegisterOpStorageType("conv2d", typeof(CudaStorage))]
+        public static Tensor Conv2d(Tensor result, Tensor input, Tensor weight, Tensor bias, int strideH, int strideW, int padH, int padW, int dilationH, int dilationW, int groups)
+        {
+            if (input.DimensionCount != 4 || weight.DimensionCount != 4)
+                throw new InvalidOperationException("conv2d expects 4D input (NCHW) and 4D weight [outCh,inCh,kH,kW]");
+            if (dilationH != 1 || dilationW != 1)
+                throw new NotSupportedException("conv2d currently supports dilationH=dilationW=1 only");
+            if (groups != 1)
+                throw new NotSupportedException("conv2d currently supports groups=1 only");
+
+            int N = (int)input.Sizes[0];
+            int outCh = (int)weight.Sizes[0];
+            int inCh = (int)weight.Sizes[1];
+            int kH = (int)weight.Sizes[2];
+            int kW = (int)weight.Sizes[3];
+            if ((int)input.Sizes[1] != inCh)
+                throw new InvalidOperationException("conv2d input channels must match weight input channels when groups=1");
+            if (bias != null && (bias.DimensionCount != 1 || (int)bias.Sizes[0] != outCh))
+                throw new InvalidOperationException("conv2d bias must be 1D with length outCh");
+
+            int IH = (int)input.Sizes[2];
+            int IW = (int)input.Sizes[3];
+            int OH = (IH + 2 * padH - kH) / strideH + 1;
+            int OW = (IW + 2 * padW - kW) / strideW + 1;
+            int K = (int)(weight.Sizes[1] * weight.Sizes[2] * weight.Sizes[3]);
+
+            Tensor writeTarget = TensorResultBuilder.GetWriteTarget(result, input, true, N, outCh, OH, OW);
+
+            // Fast path: native im2col + cuBLAS addmm. Falls back to CPU conv2d wholesale on a miss.
+            if (input.IsContiguous() && writeTarget.IsContiguous())
+            {
+                using Tensor finput = Im2col(null, input, kH, kW, strideH, strideW, padH, padW);   // [N, K, OH*OW]
+                using Tensor weight2d = weight.View(outCh, K);
+                for (int i = 0; i < N; i++)
+                {
+                    using Tensor finput_i = finput.Select(0, i).View(K, (long)OH * OW);
+                    using Tensor output_i = writeTarget.Select(0, i).View(outCh, (long)OH * OW);
+                    if (bias != null)
+                    {
+                        using Tensor bias2d = bias.View(outCh, 1);
+                        using Tensor biasExp = bias2d.Expand(outCh, (long)OH * OW);
+                        Ops.Copy(output_i, biasExp);
+                        Ops.Addmm(output_i, 1, output_i, 1, weight2d, finput_i);
+                    }
+                    else
+                    {
+                        Ops.Addmm(output_i, 0, output_i, 1, weight2d, finput_i);
+                    }
+                }
+                return writeTarget;
+            }
+
+            return CudaCpuFallback.InvokeTensor("conv2d", writeTarget, writeTarget, input, weight, bias, strideH, strideW, padH, padW, dilationH, dilationW, groups);
+        }
+
+        // interpolate_nearest: native kernel; CPU fallback on miss.
+        [RegisterOpStorageType("interpolate_nearest", typeof(CudaStorage))]
+        public static Tensor InterpolateNearest(Tensor result, Tensor src, int scaleH, int scaleW)
+        {
+            long[] outSizes = new long[] { src.Sizes[0], src.Sizes[1], src.Sizes[2] * scaleH, src.Sizes[3] * scaleW };
+            Tensor writeTarget = TensorResultBuilder.GetWriteTarget(result, src, true, outSizes);
+            if (CudaKernelOps.TryInterpolateNearest(writeTarget, src, scaleH, scaleW))
+                return writeTarget;
+
+            return CudaCpuFallback.InvokeTensor("interpolate_nearest", writeTarget, writeTarget, src, scaleH, scaleW);
+        }
+
+        // groupnorm: native kernel; CPU fallback on miss.
+        [RegisterOpStorageType("groupnorm", typeof(CudaStorage))]
+        public static Tensor GroupNorm(Tensor result, Tensor src, Tensor gamma, Tensor beta, int groups, float eps)
+        {
+            Tensor writeTarget = TensorResultBuilder.GetWriteTarget(result, src, true, src.Sizes);
+            if (CudaKernelOps.TryGroupNorm(writeTarget, src, gamma, beta, groups, eps))
+                return writeTarget;
+
+            return CudaCpuFallback.InvokeTensor("groupnorm", writeTarget, writeTarget, src, gamma, beta, groups, eps);
+        }
     }
 }

@@ -2108,10 +2108,218 @@ namespace TensorSharp.Cuda
             return true;
         }
 
+        // Fused per-head Q/K RMSNorm + 3-axis gathered RoPE, in-place on qkv [N, heads, headDim].
+        // weight [headDim] float; cos*/sin* float tables; posIds [N,3] int32.
+        public static bool TryQkNormRope3axis(
+            Tensor qkv, Tensor weight,
+            Tensor cos0, Tensor sin0, int len0,
+            Tensor cos1, Tensor sin1, int len1,
+            Tensor cos2, Tensor sin2, int len2,
+            Tensor posIds, int headDim, float eps)
+        {
+            if (qkv.DimensionCount != 3)
+                return false;
+            if (!TryGetContiguous(qkv, out CudaStorage qkvStorage, out IntPtr qkvPtr, out long qkvCount) ||
+                !TryGetContiguousFloat(weight, out CudaStorage wStorage, out IntPtr wPtr, out int wCount) ||
+                !TryGetContiguousFloat(cos0, out CudaStorage c0Storage, out IntPtr c0, out _) ||
+                !TryGetContiguousFloat(sin0, out CudaStorage s0Storage, out IntPtr s0, out _) ||
+                !TryGetContiguousFloat(cos1, out CudaStorage c1Storage, out IntPtr c1, out _) ||
+                !TryGetContiguousFloat(sin1, out CudaStorage s1Storage, out IntPtr s1, out _) ||
+                !TryGetContiguousFloat(cos2, out CudaStorage c2Storage, out IntPtr c2, out _) ||
+                !TryGetContiguousFloat(sin2, out CudaStorage s2Storage, out IntPtr s2, out _) ||
+                !TryGetContiguous(posIds, out CudaStorage posStorage, out IntPtr posPtr, out long posCount))
+                return false;
+
+            int N = (int)qkv.Sizes[0];
+            int heads = (int)qkv.Sizes[1];
+            if ((int)qkv.Sizes[2] != headDim || wCount != headDim || posCount != (long)N * 3)
+                return false;
+            if (qkvCount != (long)N * heads * headDim)
+                return false;
+
+            CudaAllocator allocator = qkvStorage.AllocatorImpl;
+            if (!TryGetKernels(allocator, out CudaKernels kernels))
+                return false;
+
+            wStorage.EnsureDeviceCurrent();
+            c0Storage.EnsureDeviceCurrent();
+            s0Storage.EnsureDeviceCurrent();
+            c1Storage.EnsureDeviceCurrent();
+            s1Storage.EnsureDeviceCurrent();
+            c2Storage.EnsureDeviceCurrent();
+            s2Storage.EnsureDeviceCurrent();
+            posStorage.EnsureDeviceCurrent();
+            qkvStorage.EnsureDeviceCurrent();   // read-modify-write
+            allocator.Context.MakeCurrent();
+            kernels.LaunchQkNormRope3axisF32(qkvPtr, wPtr, c0, s0, len0, c1, s1, len1, c2, s2, len2, posPtr, N, heads, headDim, eps, allocator.Stream.Handle);
+            qkvStorage.MarkDeviceModified();
+            return true;
+        }
+
+        // im2col: NCHW [N,C,IH,IW] -> [N, C*kH*kW, OH*OW].
+        public static bool TryIm2col(Tensor result, Tensor input, int kH, int kW, int dH, int dW, int pH, int pW)
+        {
+            if (input.DimensionCount != 4 || result.DimensionCount != 3)
+                return false;
+            if (!TryGetContiguousFloat(input, out CudaStorage inStorage, out IntPtr inPtr, out int inCount) ||
+                !TryGetContiguousFloat(result, out CudaStorage resStorage, out IntPtr resPtr, out int resCount))
+                return false;
+
+            int N = (int)input.Sizes[0];
+            int C = (int)input.Sizes[1];
+            int IH = (int)input.Sizes[2];
+            int IW = (int)input.Sizes[3];
+            int OH = (IH + 2 * pH - kH) / dH + 1;
+            int OW = (IW + 2 * pW - kW) / dW + 1;
+            long expectIn = (long)N * C * IH * IW;
+            long expectRes = (long)N * C * kH * kW * OH * OW;
+            if (inCount != expectIn || resCount != expectRes)
+                return false;
+
+            CudaAllocator allocator = resStorage.AllocatorImpl;
+            if (!TryGetKernels(allocator, out CudaKernels kernels))
+                return false;
+
+            inStorage.EnsureDeviceCurrent();
+            allocator.Context.MakeCurrent();
+            kernels.LaunchIm2colF32(inPtr, resPtr, N, C, IH, IW, OH, OW, kH, kW, dH, dW, pH, pW, allocator.Stream.Handle);
+            resStorage.MarkDeviceModified();
+            return true;
+        }
+
+        // nearest 2D upsample (NCHW) by integer scaleH/scaleW.
+        public static bool TryInterpolateNearest(Tensor result, Tensor src, int scaleH, int scaleW)
+        {
+            if (src.DimensionCount != 4 || result.DimensionCount != 4)
+                return false;
+            if (!TryGetContiguousFloat(src, out CudaStorage srcStorage, out IntPtr srcPtr, out int srcCount) ||
+                !TryGetContiguousFloat(result, out CudaStorage resStorage, out IntPtr resPtr, out int resCount))
+                return false;
+
+            int N = (int)src.Sizes[0];
+            int C = (int)src.Sizes[1];
+            int IH = (int)src.Sizes[2];
+            int IW = (int)src.Sizes[3];
+            long expectSrc = (long)N * C * IH * IW;
+            long expectRes = (long)N * C * (IH * scaleH) * (IW * scaleW);
+            if (srcCount != expectSrc || resCount != expectRes)
+                return false;
+
+            CudaAllocator allocator = resStorage.AllocatorImpl;
+            if (!TryGetKernels(allocator, out CudaKernels kernels))
+                return false;
+
+            srcStorage.EnsureDeviceCurrent();
+            allocator.Context.MakeCurrent();
+            kernels.LaunchInterpolateNearestF32(srcPtr, resPtr, N, C, IH, IW, scaleH, scaleW, allocator.Stream.Handle);
+            resStorage.MarkDeviceModified();
+            return true;
+        }
+
         private static bool TryGetKernels(CudaAllocator allocator, out CudaKernels kernels)
         {
             kernels = allocator.Kernels;
             return kernels != null;
+        }
+
+        // GroupNorm over NCHW [N,C,H,W], gamma/beta [C]. groups divides C.
+        public static bool TryGroupNorm(Tensor result, Tensor src, Tensor gamma, Tensor beta, int groups, float eps)
+        {
+            if (src.DimensionCount != 4)
+                return false;
+
+            CudaStorage resStorage, srcStorage, gStorage, bStorage;
+            IntPtr resPtr, srcPtr, gPtr, bPtr;
+            int gCount, bCount;
+            if (!TryGetContiguousFloat(result, out resStorage, out resPtr, out _) ||
+                !TryGetContiguousFloat(src, out srcStorage, out srcPtr, out _) ||
+                !TryGetContiguousFloat(gamma, out gStorage, out gPtr, out gCount) ||
+                !TryGetContiguousFloat(beta, out bStorage, out bPtr, out bCount))
+                return false;
+
+            int N = (int)src.Sizes[0], C = (int)src.Sizes[1], H = (int)src.Sizes[2], W = (int)src.Sizes[3];
+            if (groups <= 0 || C % groups != 0 || gCount != C || bCount != C)
+                return false;
+
+            CudaAllocator allocator = resStorage.AllocatorImpl;
+            if (!TryGetKernels(allocator, out CudaKernels kernels))
+                return false;
+
+            srcStorage.EnsureDeviceCurrent();
+            gStorage.EnsureDeviceCurrent();
+            bStorage.EnsureDeviceCurrent();
+            allocator.Context.MakeCurrent();
+            kernels.LaunchGroupNormF32(srcPtr, resPtr, gPtr, bPtr, N, C, H, W, groups, eps, allocator.Stream.Handle);
+            resStorage.MarkDeviceModified();
+            return true;
+        }
+
+        // Flash-attention single-head SDPA for VAE mid-block, no seqK cap. Q/K/V/out: [batch, seq, dim].
+        public static bool TryVaeMidAttention(Tensor result, Tensor q, Tensor k, Tensor v, float scale)
+        {
+            if (q.DimensionCount != 3 || k.DimensionCount != 3 || v.DimensionCount != 3 || result.DimensionCount != 3)
+                return false;
+            if (!TryGetContiguousFloat(result, out CudaStorage resStorage, out IntPtr resPtr, out _) ||
+                !TryGetContiguousFloat(q, out CudaStorage qStorage, out IntPtr qPtr, out _) ||
+                !TryGetContiguousFloat(k, out CudaStorage kStorage, out IntPtr kPtr, out _) ||
+                !TryGetContiguousFloat(v, out CudaStorage vStorage, out IntPtr vPtr, out _))
+                return false;
+
+            int batch = (int)q.Sizes[0], seq = (int)q.Sizes[1], dim = (int)q.Sizes[2];
+            if (q.Sizes[0] != k.Sizes[0] || q.Sizes[0] != v.Sizes[0] ||
+                k.Sizes[1] != seq || v.Sizes[1] != seq ||
+                k.Sizes[2] != dim || v.Sizes[2] != dim ||
+                result.Sizes[0] != batch || result.Sizes[1] != seq || result.Sizes[2] != dim)
+                return false;
+            // blockDim.x == dim (one thread per output element); warp-reduce used by block_reduce needs dim as full block
+            // shared mem ~ (8 + 2*8*dim + 2)*4 bytes; guard against exceeding device shared mem (48KB usable).
+            if (dim > 1024 || (2 * 8 * dim + 8 + 2) * 4 > 46000)
+                return false;
+
+            CudaAllocator allocator = resStorage.AllocatorImpl;
+            if (!TryGetKernels(allocator, out CudaKernels kernels))
+                return false;
+
+            qStorage.EnsureDeviceCurrent();
+            kStorage.EnsureDeviceCurrent();
+            vStorage.EnsureDeviceCurrent();
+            allocator.Context.MakeCurrent();
+            kernels.LaunchVaeMidAttentionF32(qPtr, kPtr, vPtr, resPtr, batch, seq, dim, scale, allocator.Stream.Handle);
+            resStorage.MarkDeviceModified();
+            return true;
+        }
+
+        // NCHW-native flash-attention SDPA for VAE mid-block. Q/K/V/out: [B,C,H,W]. No seq cap, no host transpose.
+        public static bool TryVaeMidAttentionNchw(Tensor result, Tensor q, Tensor k, Tensor v, float scale)
+        {
+            if (q.DimensionCount != 4 || k.DimensionCount != 4 || v.DimensionCount != 4 || result.DimensionCount != 4)
+                return false;
+            if (!TryGetContiguousFloat(result, out CudaStorage resStorage, out IntPtr resPtr, out _) ||
+                !TryGetContiguousFloat(q, out CudaStorage qStorage, out IntPtr qPtr, out _) ||
+                !TryGetContiguousFloat(k, out CudaStorage kStorage, out IntPtr kPtr, out _) ||
+                !TryGetContiguousFloat(v, out CudaStorage vStorage, out IntPtr vPtr, out _))
+                return false;
+
+            int b = (int)q.Sizes[0], C = (int)q.Sizes[1], H = (int)q.Sizes[2], W = (int)q.Sizes[3];
+            if (k.Sizes[0] != b || v.Sizes[0] != b || k.Sizes[1] != C || v.Sizes[1] != C ||
+                k.Sizes[2] != H || v.Sizes[2] != H || k.Sizes[3] != W || v.Sizes[3] != W ||
+                result.Sizes[0] != b || result.Sizes[1] != C || result.Sizes[2] != H || result.Sizes[3] != W)
+                return false;
+            // blockDim.x == C; shared mem ~ (8 + 2*8*C + 2)*4 bytes <= ~46KB; C <= 1024.
+            if (C > 1024 || (2 * 8 * C + 8 + 2) * 4 > 46000)
+                return false;
+
+            CudaAllocator allocator = resStorage.AllocatorImpl;
+            if (!TryGetKernels(allocator, out CudaKernels kernels))
+                return false;
+
+            qStorage.EnsureDeviceCurrent();
+            kStorage.EnsureDeviceCurrent();
+            vStorage.EnsureDeviceCurrent();
+            allocator.Context.MakeCurrent();
+            kernels.LaunchVaeMidAttentionNchwF32(qPtr, kPtr, vPtr, resPtr, b, C, H, W, scale, allocator.Stream.Handle);
+            resStorage.MarkDeviceModified();
+            return true;
         }
 
         private static bool SameShape(Tensor a, Tensor b)

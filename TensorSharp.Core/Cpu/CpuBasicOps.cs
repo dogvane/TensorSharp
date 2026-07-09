@@ -1360,5 +1360,117 @@ namespace TensorSharp.Cpu
             NativeWrapper.InvokeTypeMatch(normall_func, writeTarget, src, value);
             return writeTarget;
         }
+
+        // 2D convolution (NCHW). weight [outCh, inCh, kH, kW], optional bias [outCh].
+        // Wraps the existing SpatialConvolutionMM im2col+GEMM implementation.
+        // Image-to-column (im2col) for 2D conv. NCHW input -> [N, inCh*kH*kW, OH*OW].
+        [RegisterOpStorageType("im2col", typeof(CpuStorage))]
+        public Tensor Im2col(Tensor result, Tensor input, int kH, int kW, int dH, int dW, int pH, int pW)
+        {
+            if (input.DimensionCount != 4)
+                throw new InvalidOperationException("im2col expects 4D input (NCHW)");
+
+            ConvolutionDesc2d cd = new ConvolutionDesc2d(kW, kH, dW, dH, pH, pW);
+            long[] inputSizes = input.Sizes.ToArray();
+            // OutputSize needs a weight shape only to read nOutputPlane (index 0); we pass a synthetic
+            // weightSizes so the OH/OW math (which ignores nOutputPlane) is computed correctly.
+            long[] dummyWeight = new long[] { 1, inputSizes[1], kH, kW };
+            long[] outputSizes = SpatialConvolutionMM.OutputSize(inputSizes, dummyWeight, cd);
+            long[] finputSizes = SpatialConvolutionMM.FInputSize(inputSizes, outputSizes, cd);
+            Tensor writeTarget = TensorResultBuilder.GetWriteTarget(result, input, true, finputSizes);
+            SpatialConvolutionMM.Im2colOnly(input, writeTarget, cd);
+            return writeTarget;
+        }
+
+        // 2D convolution (NCHW). weight [outCh, inCh, kH, kW], optional bias [outCh].
+        // Implemented as im2col + addmm (+bias): conv(x) = weight[outCh,K] @ im2col(x)[N,K,OH*OW] + bias.
+        [RegisterOpStorageType("conv2d", typeof(CpuStorage))]
+        public Tensor Conv2d(Tensor result, Tensor input, Tensor weight, Tensor bias, int strideH, int strideW, int padH, int padW, int dilationH, int dilationW, int groups)
+        {
+            if (input.DimensionCount != 4 || weight.DimensionCount != 4)
+                throw new InvalidOperationException("conv2d expects 4D input (NCHW) and 4D weight [outCh,inCh,kH,kW]");
+            if (dilationH != 1 || dilationW != 1)
+                throw new NotSupportedException("conv2d currently supports dilationH=dilationW=1 only");
+            if (groups != 1)
+                throw new NotSupportedException("conv2d currently supports groups=1 only");
+
+            long[] inputSizes = input.Sizes.ToArray();
+            long[] weightSizes = weight.Sizes.ToArray();
+            int kH = (int)weightSizes[2];
+            int kW = (int)weightSizes[3];
+            if (inputSizes[1] != weightSizes[1])
+                throw new InvalidOperationException("conv2d input channels must match weight input channels when groups=1");
+            if (bias != null && (bias.DimensionCount != 1 || bias.Sizes[0] != weightSizes[0]))
+                throw new InvalidOperationException("conv2d bias must be 1D with length outCh");
+
+            ConvolutionDesc2d cd = new ConvolutionDesc2d(kW, kH, strideW, strideH, padW, padH);
+            long[] outputSizes = SpatialConvolutionMM.OutputSize(inputSizes, weightSizes, cd);
+            long n = inputSizes[0];
+            int nOutputPlane = (int)weightSizes[0];
+            int K = (int)(weightSizes[1] * weightSizes[2] * weightSizes[3]);   // inCh*kH*kW
+            long ohw = outputSizes[2] * outputSizes[3];
+
+            Tensor writeTarget = TensorResultBuilder.GetWriteTarget(result, input, true, outputSizes);
+
+            // weight as 2D [outCh, K]
+            using Tensor weight2d = weight.View(nOutputPlane, K);
+
+            // im2col -> finput [N, K, OH*OW]
+            using Tensor finput = Ops.Im2col(null, input, kH, kW, strideH, strideW, padH, padW);
+
+            // per-sample addmm: output[n] = bias + weight @ finput[n]
+            for (int i = 0; i < n; i++)
+            {
+                using Tensor finput_i = finput.Select(0, i).View(K, ohw);            // [K, OH*OW]
+                using Tensor output_i = writeTarget.Select(0, i).View(nOutputPlane, ohw); // [outCh, OH*OW]
+
+                if (bias != null)
+                {
+                    using Tensor bias2d = bias.View(nOutputPlane, 1);
+                    using Tensor biasExp = bias2d.Expand(nOutputPlane, ohw);
+                    Ops.Copy(output_i, biasExp);
+                }
+                else
+                {
+                    Ops.Fill(output_i, 0);
+                }
+                Ops.Addmm(output_i, 1, output_i, 1, weight2d, finput_i);
+            }
+
+            return writeTarget;
+        }
+
+        // Nearest-neighbor 2D upsample (NCHW) by integer factors along H and W.
+        [RegisterOpStorageType("interpolate_nearest", typeof(CpuStorage))]
+        public Tensor InterpolateNearest(Tensor result, Tensor src, int scaleH, int scaleW)
+        {
+            if (src.DimensionCount != 4)
+            {
+                throw new InvalidOperationException("interpolate_nearest expects 4D (NCHW) input");
+            }
+
+            long[] outSizes = new long[]
+            {
+                src.Sizes[0],
+                src.Sizes[1],
+                src.Sizes[2] * scaleH,
+                src.Sizes[3] * scaleW,
+            };
+
+            Tensor writeTarget = TensorResultBuilder.GetWriteTarget(result, src, true, outSizes);
+            TensorApplyCPU.InterpolateNearest(writeTarget, src, scaleH, scaleW);
+            return writeTarget;
+        }
+
+        // GroupNorm (NCHW) with affine gamma/beta [C]. groups divides C.
+        [RegisterOpStorageType("groupnorm", typeof(CpuStorage))]
+        public Tensor GroupNorm(Tensor result, Tensor src, Tensor gamma, Tensor beta, int groups, float eps)
+        {
+            if (src.DimensionCount != 4)
+                throw new InvalidOperationException("groupnorm expects 4D (NCHW) input");
+            Tensor writeTarget = TensorResultBuilder.GetWriteTarget(result, src, true, src.Sizes);
+            TensorApplyCPU.GroupNorm(writeTarget, src, gamma, beta, groups, eps);
+            return writeTarget;
+        }
     }
 }

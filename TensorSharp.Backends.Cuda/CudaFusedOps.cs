@@ -314,6 +314,42 @@ namespace TensorSharp.Cuda
             return CudaKernelOps.TryAddBiasRows(tensor, bias);
         }
 
+        /// <summary>
+        /// Fused per-head Q/K RMSNorm + 3-axis gathered RoPE (Z-Image DiT), in-place on
+        /// <paramref name="qkv"/> [N, heads, headDim]. <paramref name="weight"/> is the RMSNorm scale
+        /// [headDim]; cos*/sin* are the per-axis precomputed tables of lengths len0/len1/len2;
+        /// <paramref name="posIds"/> is [N,3] int32. Returns false on shape/contiguity miss.
+        /// </summary>
+        public static bool TryQkNormRope3axis(
+            Tensor qkv, Tensor weight,
+            Tensor cos0, Tensor sin0, int len0,
+            Tensor cos1, Tensor sin1, int len1,
+            Tensor cos2, Tensor sin2, int len2,
+            Tensor posIds, int headDim, float eps)
+        {
+            return CudaKernelOps.TryQkNormRope3axis(qkv, weight, cos0, sin0, len0, cos1, sin1, len1, cos2, sin2, len2, posIds, headDim, eps);
+        }
+
+        /// <summary>
+        /// Flash-attention single-head SDPA for the VAE mid-block — no seqK cap (unlike the generic
+        /// SDPA op which is capped at 8192). Q/K/V/result are [batch, seq, dim], unmasked. Returns false
+        /// on shape/shared-mem miss.
+        /// </summary>
+        public static bool TryVaeMidAttention(Tensor result, Tensor q, Tensor k, Tensor v, float scale)
+        {
+            return CudaKernelOps.TryVaeMidAttention(result, q, k, v, scale);
+        }
+
+        /// <summary>
+        /// NCHW-native flash-attention single-head SDPA for the VAE mid-block. Q/K/V/result are
+        /// [B,C,H,W] — skips the two host NCHW&lt;-&gt;NHWC transposes that TryVaeMidAttention needs.
+        /// No seqK cap. Returns false on shape/shared-mem miss.
+        /// </summary>
+        public static bool TryVaeMidAttentionNchw(Tensor result, Tensor q, Tensor k, Tensor v, float scale)
+        {
+            return CudaKernelOps.TryVaeMidAttentionNchw(result, q, k, v, scale);
+        }
+
         public static bool TryFlatToHeadFirst(Tensor result, Tensor src, int numHeads, int seqLen, int headDim)
         {
             return CudaKernelOps.TryFlatToHeadFirst(result, src, numHeads, seqLen, headDim);

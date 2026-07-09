@@ -47,6 +47,8 @@ ScaffoldingReadMe.txt
 ~$*
 *~
 CodeCoverage/
+TensorSharp.Models\Models\ZImage\Z-Image
+.vs/
 
 # MSBuild Binary and Structured Log
 *.binlog

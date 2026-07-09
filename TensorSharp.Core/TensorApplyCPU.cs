@@ -3153,6 +3153,93 @@ namespace TensorSharp
 			return (1.0f - resW * resW) * resG;
 		}
 
+		/// <summary>
+		/// Nearest-neighbor 2D upsample of an NCHW tensor along H and W by integer factors scaleH/scaleW.
+		/// </summary>
+		unsafe static public void InterpolateNearest(Tensor result, Tensor src, int scaleH, int scaleW)
+		{
+			if (src.DimensionCount != 4 || result.DimensionCount != 4)
+			{
+				throw new InvalidOperationException("InterpolateNearest expects 4D (NCHW) tensors");
+			}
+
+			long n = src.Sizes[0];
+			long c = src.Sizes[1];
+			long inH = src.Sizes[2];
+			long inW = src.Sizes[3];
+			long outH = result.Sizes[2];
+			long outW = result.Sizes[3];
+
+			if (outH != inH * scaleH || outW != inW * scaleW)
+			{
+				throw new InvalidOperationException($"InterpolateNearest output HxW ({outH}x{outW}) must equal input HxW ({inH}x{inW}) * scale ({scaleH}x{scaleW})");
+			}
+
+			if (!TryGetContiguousFloat(src, out float* srcPtr, out int srcLength) ||
+				!TryGetContiguousFloat(result, out float* dstPtr, out int dstLength) ||
+				srcLength != n * c * inH * inW || dstLength != n * c * outH * outW)
+			{
+				throw new InvalidOperationException("InterpolateNearest requires contiguous float32 tensors");
+			}
+
+			long channelStride = inH * inW;
+			long outChannelStride = outH * outW;
+			long nc = n * c;
+
+			Parallel.For(0, nc, (nci) =>
+			{
+				float* inCh = srcPtr + nci * channelStride;
+				float* outCh = dstPtr + nci * outChannelStride;
+				for (long y = 0; y < outH; y++)
+				{
+					long iy = y / scaleH;
+					float* inRow = inCh + iy * inW;
+					float* outRow = outCh + y * outW;
+					for (long x = 0; x < outW; x++)
+					{
+						outRow[x] = inRow[x / scaleW];
+					}
+				}
+			});
+		}
+
+		/// <summary>GroupNorm over NCHW [N,C,H,W] with affine gamma/beta [C]. groups divides C.</summary>
+		unsafe static public void GroupNorm(Tensor result, Tensor src, Tensor gamma, Tensor beta, int groups, float eps)
+		{
+			if (!TryGetContiguousFloat(result, out float* op, out _) ||
+				!TryGetContiguousFloat(src, out float* xp, out _) ||
+				!TryGetContiguousFloat(gamma, out float* gp, out _) ||
+				!TryGetContiguousFloat(beta, out float* bp, out _))
+			{
+				throw new InvalidOperationException("GroupNorm requires contiguous float32 tensors");
+			}
+
+			int n = (int)src.Sizes[0], c = (int)src.Sizes[1], h = (int)src.Sizes[2], w = (int)src.Sizes[3];
+			int groupCh = c / groups;
+			int spatial = h * w;
+
+			Parallel.For(0, n * groups, bg =>
+			{
+				int ni = bg / groups, gi = bg % groups;
+				long baseOff = ((long)ni * c + (long)gi * groupCh) * spatial;
+				long groupElems = (long)groupCh * spatial;
+				double mean = 0;
+				for (long i = 0; i < groupElems; i++) mean += xp[baseOff + i];
+				mean /= groupElems;
+				double var = 0;
+				for (long i = 0; i < groupElems; i++) { double d = xp[baseOff + i] - mean; var += d * d; }
+				var /= groupElems;
+				double inv = 1.0 / Math.Sqrt(var + eps);
+				for (int ch = 0; ch < groupCh; ch++)
+				{
+					int cIdx = gi * groupCh + ch;
+					float g = gp[cIdx], be = bp[cIdx];
+					long off = baseOff + (long)ch * spatial;
+					for (int s = 0; s < spatial; s++) op[off + s] = (float)((xp[off + s] - mean) * inv * g + be);
+				}
+			});
+		}
+
 		#endregion
 	}
 }

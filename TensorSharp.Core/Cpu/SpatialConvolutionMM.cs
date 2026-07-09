@@ -56,6 +56,80 @@ namespace TensorSharp.Cpu
             return new long[] { inputSizes[0], cd.kW * cd.kH * inputSizes[1], outputSizes[2] * outputSizes[3] };
         }
 
+        /// <summary>
+        /// Image-to-column only (no GEMM). Fills <paramref name="finput"/> of shape
+        /// [N, inCh*kH*kW, OH*OW] from a 4D NCHW <paramref name="input"/>, replicating the im2col step
+        /// that <see cref="Conv2Forward"/> performs internally. Used by the standalone <c>im2col</c> op;
+        /// <c>conv2d = addmm(weight, im2col(input)) + bias</c>.
+        /// </summary>
+        public static void Im2colOnly(Tensor input, Tensor finput, ConvolutionDesc2d cd)
+        {
+            int dimf = 1;
+            int dimw = 3;
+            int dimh = 2;
+
+            long n = input.Sizes[0];
+            long nInputPlane = input.Sizes[dimf];
+            long inputWidth = input.Sizes[dimw];
+            long inputHeight = input.Sizes[dimh];
+
+            long outputWidth = (inputWidth + 2 * cd.padW - cd.kW) / cd.dW + 1;
+            long outputHeight = (inputHeight + 2 * cd.padH - cd.kH) / cd.dH + 1;
+
+            if (input.DimensionCount != 4)
+                throw new InvalidOperationException("4D input expected (NCHW order)");
+            if (finput.Sizes[0] != n || finput.Sizes[1] != cd.kW * cd.kH * nInputPlane || finput.Sizes[2] != outputHeight * outputWidth)
+                throw new InvalidOperationException("finput is incorrect size");
+
+            for (int i = 0; i < n; ++i)
+            {
+                using Tensor input_i = input.Select(0, i);
+                using Tensor finput_i = finput.Select(0, i);
+                UnfoldedCopyFrame(input_i, finput_i, cd.kW, cd.kH, cd.dW, cd.dH, cd.padW, cd.padH,
+                    nInputPlane, inputWidth, inputHeight, outputWidth, outputHeight);
+            }
+        }
+
+        private static unsafe void UnfoldedCopyFrame(Tensor input, Tensor finput,
+          int kW, int kH, int dW, int dH, int padW, int padH,
+          long nInputPlane, long inputWidth, long inputHeight, long outputWidth, long outputHeight)
+        {
+            if (input.ElementType != DType.Float32 || finput.ElementType != DType.Float32)
+                throw new NotSupportedException("Managed im2col currently supports Float32 tensors only");
+
+            float* inputBase = TensorComputePrimitives.GetFloatPointer(input);
+            float* finputBase = TensorComputePrimitives.GetFloatPointer(finput);
+            long inCStride = input.Strides[0];
+            long inHStride = input.Strides[1];
+            long inWStride = input.Strides[2];
+            long outRowStride = finput.Strides[0];
+            long outColStride = finput.Strides[1];
+
+            for (long c = 0; c < nInputPlane; c++)
+            {
+                for (int ky = 0; ky < kH; ky++)
+                {
+                    for (int kx = 0; kx < kW; kx++)
+                    {
+                        long row = (c * kH + ky) * kW + kx;
+                        for (long oy = 0; oy < outputHeight; oy++)
+                        {
+                            long iy = oy * dH - padH + ky;
+                            for (long ox = 0; ox < outputWidth; ox++)
+                            {
+                                long ix = ox * dW - padW + kx;
+                                long col = oy * outputWidth + ox;
+                                float value = 0f;
+                                if ((ulong)iy < (ulong)inputHeight && (ulong)ix < (ulong)inputWidth)
+                                    value = inputBase[c * inCStride + iy * inHStride + ix * inWStride];
+                                finputBase[row * outRowStride + col * outColStride] = value;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
 
         public static void Conv2Forward(Tensor input, Tensor output, Tensor weight, Tensor bias, Tensor finput, ConvolutionDesc2d cd)
         {
