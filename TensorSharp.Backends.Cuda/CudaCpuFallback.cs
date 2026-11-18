@@ -27,6 +27,8 @@ namespace TensorSharp.Cuda
                     $"WARNING: TensorSharp CUDA op '{opName}' has no GPU implementation for these arguments; " +
                     "it runs on the element-by-element CPU fallback (device-to-host round-trip, orders of " +
                     "magnitude slower). Reported once per op.");
+                if (Environment.GetEnvironmentVariable("TENSORSHARP_TRACE_FALLBACK") == "1")
+                    Console.Error.WriteLine(Environment.StackTrace);
             }
             catch
             {

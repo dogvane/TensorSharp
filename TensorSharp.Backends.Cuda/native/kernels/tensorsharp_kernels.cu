@@ -1,4 +1,5 @@
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <float.h>
 #include <math.h>
 #include <stdint.h>
@@ -936,8 +937,119 @@ extern "C" __global__ void ts_unary_f32(const float* input, float* output, int c
         y = gelu(x);
     else if (op == 4)
         y = tanhf(x);
+    else if (op == 5)
+        y = expf(x);
+    else if (op == 6)
+        y = logf(x);
+    else if (op == 7)
+        y = sqrtf(x);
+    else if (op == 8)
+        y = 0.5f * x * (1.0f + erff(x * 0.70710678118f));
+    else if (op == 9)
+        y = cosf(x);
     output[i] = y;
 }
+
+// Column reduction of a contiguous [rows, cols] f32 matrix over dim 0:
+// out[col] = sum_r in[r * cols + col]. One thread per output column, threads
+// of a warp coalesce their global reads. Serves both "sum" and (after a
+// host-side 1/rows scale) "mean" for the 2-D case; other shapes fall back to
+// the CPU path in CudaBasicOps.Reduce.
+extern "C" __global__ void ts_reduce_dim0_f32(const float* input, float* output, int rows, int cols)
+{
+    TS_PDL_ENTRY();
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= cols)
+        return;
+
+    float acc = 0.0f;
+    for (int r = 0; r < rows; r++)
+        acc += input[r * (size_t)cols + col];
+    output[col] = acc;
+}
+
+// Row-wise argmax over the last dimension (greedy-decode sampling step).
+// One block per row; a shared-memory reduce picks the maximum with the
+// first-maximum-wins tie-break (matches numpy/torch argmax).
+extern "C" __global__ void ts_argmax_lastdim_f32(const float* input, int* output, int rows, int cols)
+{
+    TS_PDL_ENTRY();
+    int row = blockIdx.x;
+    if (row >= rows)
+        return;
+
+    const float* x = input + (size_t)row * cols;
+    float best = -FLT_MAX;
+    int besti = 0;
+    for (int i = threadIdx.x; i < cols; i += blockDim.x)
+    {
+        float v = x[i];
+        if (v > best)
+        {
+            best = v;
+            besti = i;
+        }
+    }
+
+    __shared__ float s_val[256];
+    __shared__ int s_idx[256];
+    s_val[threadIdx.x] = best;
+    s_idx[threadIdx.x] = besti;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1)
+    {
+        if (threadIdx.x < s)
+        {
+            float other = s_val[threadIdx.x + s];
+            int otherIdx = s_idx[threadIdx.x + s];
+            if (other > s_val[threadIdx.x] ||
+                (other == s_val[threadIdx.x] && otherIdx < s_idx[threadIdx.x]))
+            {
+                s_val[threadIdx.x] = other;
+                s_idx[threadIdx.x] = otherIdx;
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0)
+        output[row] = s_idx[0];
+}
+
+// Elementwise F32<->F16 casts for hosts that keep F16 weights resident on the
+// device (fp16 safetensors checkpoints).
+extern "C" __global__ void ts_cast_f32_f16(const float* input, half* output, int count)
+{
+    TS_PDL_ENTRY();
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count)
+        output[i] = __float2half_rn(input[i]);
+}
+
+extern "C" __global__ void ts_cast_f16_f32(const half* input, float* output, int count)
+{
+    TS_PDL_ENTRY();
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count)
+        output[i] = __half2float(input[i]);
+}
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+extern "C" __global__ void ts_cast_f32_bf16(const float* input, __nv_bfloat16* output, int count)
+{
+    TS_PDL_ENTRY();
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count)
+        output[i] = __float2bfloat16_rn(input[i]);
+}
+
+extern "C" __global__ void ts_cast_bf16_f32(const __nv_bfloat16* input, float* output, int count)
+{
+    TS_PDL_ENTRY();
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count)
+        output[i] = __bfloat162float(input[i]);
+}
+#endif
 
 extern "C" __global__ void ts_binary_f32(const float* lhs, const float* rhs, float* output, int count, int op)
 {

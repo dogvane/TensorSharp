@@ -74,10 +74,16 @@ namespace TensorSharp.Cuda
         public static Tensor Sign(Tensor result, Tensor src) => Unary("sign", result, src);
 
         [RegisterOpStorageType("exp", typeof(CudaStorage))]
-        public static Tensor Exp(Tensor result, Tensor src) => Unary("exp", result, src);
+        public static Tensor Exp(Tensor result, Tensor src) => Unary("exp", result, src, CudaUnaryOp.Exp);
 
         [RegisterOpStorageType("log", typeof(CudaStorage))]
-        public static Tensor Log(Tensor result, Tensor src) => Unary("log", result, src);
+        public static Tensor Log(Tensor result, Tensor src) => Unary("log", result, src, CudaUnaryOp.Log);
+
+        [RegisterOpStorageType("sqrt", typeof(CudaStorage))]
+        public static Tensor Sqrt(Tensor result, Tensor src) => Unary("sqrt", result, src, CudaUnaryOp.Sqrt);
+
+        [RegisterOpStorageType("gelu_erf", typeof(CudaStorage))]
+        public static Tensor GeluErf(Tensor result, Tensor src) => Unary("gelu_erf", result, src, CudaUnaryOp.GeluErf);
 
         [RegisterOpStorageType("log1p", typeof(CudaStorage))]
         public static Tensor Log1p(Tensor result, Tensor src) => Unary("log1p", result, src);
@@ -101,7 +107,7 @@ namespace TensorSharp.Cuda
         public static Tensor Relu(Tensor result, Tensor src) => Unary("relu", result, src, CudaUnaryOp.Relu);
 
         [RegisterOpStorageType("cos", typeof(CudaStorage))]
-        public static Tensor Cos(Tensor result, Tensor src) => Unary("cos", result, src);
+        public static Tensor Cos(Tensor result, Tensor src) => Unary("cos", result, src, CudaUnaryOp.Cos);
 
         [RegisterOpStorageType("tan", typeof(CudaStorage))]
         public static Tensor Tan(Tensor result, Tensor src) => Unary("tan", result, src);
@@ -535,6 +541,22 @@ namespace TensorSharp.Cuda
 
         private static Tensor Reduce(string opName, Tensor result, Tensor src, int dimension)
         {
+            // fast path: contiguous 2-D f32 reduced over dim 0 ([rows, cols] ->
+            // [1, cols]) via the column-reduction kernel; mean applies 1/rows
+            // on the GPU afterwards. Everything else keeps the CPU fallback.
+            if (dimension == 0 &&
+                src.Storage is CudaStorage && src.IsContiguous() &&
+                src.ElementType == DType.Float32 && src.DimensionCount == 2)
+            {
+                long rows = src.Sizes[0], cols = src.Sizes[1];
+                Tensor writeTarget = TensorResultBuilder.GetWriteTarget(result, src, false, 1, cols);
+                if (CudaKernelOps.TryReduceDim0F32(writeTarget, src))
+                {
+                    if (opName == "mean" && rows > 1)
+                        Scalar("mean_scale", writeTarget, writeTarget, 1f / rows, CudaScalarOp.Mul);
+                    return writeTarget;
+                }
+            }
             return CudaCpuFallback.InvokeTensor(opName, result, result, src, dimension);
         }
     }

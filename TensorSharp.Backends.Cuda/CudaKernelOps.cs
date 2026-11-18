@@ -11,6 +11,11 @@ namespace TensorSharp.Cuda
         SiLU = 2,
         GELU = 3,
         Tanh = 4,
+        Exp = 5,
+        Log = 6,
+        Sqrt = 7,
+        GeluErf = 8,
+        Cos = 9,
     }
 
     internal enum CudaBinaryActivationOp
@@ -360,6 +365,36 @@ namespace TensorSharp.Cuda
             srcStorage.EnsureDeviceCurrent();
             allocator.Context.MakeCurrent();
             kernels.LaunchUnaryF32(srcPtr, resultPtr, count, (int)op, allocator.Stream.Handle);
+            resultStorage.MarkDeviceModified();
+            return true;
+        }
+
+        /// <summary>
+        /// Dim-0 sum over a contiguous [rows, cols] f32 tensor into [1, cols]
+        /// (the "mean" op applies 1/rows on top in CudaBasicOps).
+        /// </summary>
+        public static bool TryReduceDim0F32(Tensor result, Tensor src)
+        {
+            if (!TryGetContiguousFloat(result, out CudaStorage resultStorage, out IntPtr resultPtr, out int resultCount) ||
+                !TryGetContiguousFloat(src, out CudaStorage srcStorage, out IntPtr srcPtr, out int srcCount) ||
+                src.DimensionCount != 2 ||
+                result.DimensionCount != 2 ||
+                result.Sizes[0] != 1 ||
+                result.Sizes[1] != src.Sizes[1] ||
+                resultCount != src.Sizes[1] ||
+                srcCount != src.Sizes[0] * src.Sizes[1])
+            {
+                return false;
+            }
+
+            CudaAllocator allocator = resultStorage.AllocatorImpl;
+            if (!TryGetKernels(allocator, out CudaKernels kernels))
+                return false;
+
+            srcStorage.EnsureDeviceCurrent();
+            allocator.Context.MakeCurrent();
+            kernels.LaunchReduceDim0F32(srcPtr, resultPtr,
+                checked((int)src.Sizes[0]), checked((int)src.Sizes[1]), allocator.Stream.Handle);
             resultStorage.MarkDeviceModified();
             return true;
         }

@@ -15,6 +15,12 @@ namespace TensorSharp.Cuda
         private readonly IntPtr fillF32;
         private readonly IntPtr fillF16;
         private readonly IntPtr unaryF32;
+        private readonly IntPtr reduceDim0F32;
+        private readonly IntPtr castF32F16;
+        private readonly IntPtr castF16F32;
+        private readonly IntPtr castF32Bf16;
+        private readonly IntPtr castBf16F32;
+        private readonly IntPtr argmaxLastDimF32;
         private readonly IntPtr binaryF32;
         private readonly IntPtr binaryRowBcastF32;
         private readonly IntPtr scalarF32;
@@ -170,6 +176,12 @@ namespace TensorSharp.Cuda
             fillF32 = module.GetFunction("ts_fill_f32");
             fillF16 = module.GetFunction("ts_fill_f16");
             unaryF32 = module.GetFunction("ts_unary_f32");
+            reduceDim0F32 = module.GetFunction("ts_reduce_dim0_f32");
+            castF32F16 = module.GetFunction("ts_cast_f32_f16");
+            castF16F32 = module.GetFunction("ts_cast_f16_f32");
+            castF32Bf16 = module.TryGetFunction("ts_cast_f32_bf16");
+            castBf16F32 = module.TryGetFunction("ts_cast_bf16_f32");
+            argmaxLastDimF32 = module.TryGetFunction("ts_argmax_lastdim_f32");
             binaryF32 = module.GetFunction("ts_binary_f32");
             binaryRowBcastF32 = module.GetFunction("ts_binary_row_bcast_f32");
             scalarF32 = module.GetFunction("ts_scalar_f32");
@@ -510,6 +522,66 @@ namespace TensorSharp.Cuda
             int opArg = op;
             void** args = stackalloc void*[] { &inputArg, &outputArg, &countArg, &opArg };
             Launch(unaryF32, Grid(count), 1, 1, BlockSize, 1, 1, 0, stream, args);
+        }
+
+        public void LaunchReduceDim0F32(IntPtr input, IntPtr output, int rows, int cols, IntPtr stream)
+        {
+            IntPtr inputArg = input;
+            IntPtr outputArg = output;
+            int rowsArg = rows;
+            int colsArg = cols;
+            void** args = stackalloc void*[] { &inputArg, &outputArg, &rowsArg, &colsArg };
+            Launch(reduceDim0F32, Grid(cols), 1, 1, BlockSize, 1, 1, 0, stream, args);
+        }
+
+        public void LaunchCastF32ToF16(IntPtr input, IntPtr output, int count, IntPtr stream)
+        {
+            IntPtr inputArg = input;
+            IntPtr outputArg = output;
+            int countArg = count;
+            void** args = stackalloc void*[] { &inputArg, &outputArg, &countArg };
+            Launch(castF32F16, Grid(count), 1, 1, BlockSize, 1, 1, 0, stream, args);
+        }
+
+        public void LaunchCastF16ToF32(IntPtr input, IntPtr output, int count, IntPtr stream)
+        {
+            IntPtr inputArg = input;
+            IntPtr outputArg = output;
+            int countArg = count;
+            void** args = stackalloc void*[] { &inputArg, &outputArg, &countArg };
+            Launch(castF16F32, Grid(count), 1, 1, BlockSize, 1, 1, 0, stream, args);
+        }
+
+        public bool HasBf16Casts => castF32Bf16 != IntPtr.Zero;
+
+        public bool HasArgmaxLastDim => argmaxLastDimF32 != IntPtr.Zero;
+
+        public void LaunchArgmaxLastDimF32(IntPtr input, IntPtr output, int rows, int cols, IntPtr stream)
+        {
+            IntPtr inputArg = input;
+            IntPtr outputArg = output;
+            int rowsArg = rows;
+            int colsArg = cols;
+            void** args = stackalloc void*[] { &inputArg, &outputArg, &rowsArg, &colsArg };
+            Launch(argmaxLastDimF32, (uint)rows, 1, 1, BlockSize, 1, 1, 0, stream, args);
+        }
+
+        public void LaunchCastF32ToBf16(IntPtr input, IntPtr output, int count, IntPtr stream)
+        {
+            IntPtr inputArg = input;
+            IntPtr outputArg = output;
+            int countArg = count;
+            void** args = stackalloc void*[] { &inputArg, &outputArg, &countArg };
+            Launch(castF32Bf16, Grid(count), 1, 1, BlockSize, 1, 1, 0, stream, args);
+        }
+
+        public void LaunchCastBf16ToF32(IntPtr input, IntPtr output, int count, IntPtr stream)
+        {
+            IntPtr inputArg = input;
+            IntPtr outputArg = output;
+            int countArg = count;
+            void** args = stackalloc void*[] { &inputArg, &outputArg, &countArg };
+            Launch(castBf16F32, Grid(count), 1, 1, BlockSize, 1, 1, 0, stream, args);
         }
 
         public void LaunchBinaryF32(IntPtr lhs, IntPtr rhs, IntPtr output, int count, int op, IntPtr stream)

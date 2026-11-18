@@ -232,6 +232,18 @@ namespace TensorSharp.Cuda
             return function;
         }
 
+        /// <summary>Look up a kernel symbol, returning IntPtr.Zero when the loaded
+        /// PTX predates it (lets callers gate optional kernels without try/catch).</summary>
+        public IntPtr TryGetFunction(string name)
+        {
+            if (functions.TryGetValue(name, out IntPtr function))
+                return function;
+            if (CudaDriverApi.cuModuleGetFunction(out function, module, name) != 0)
+                return IntPtr.Zero;
+            functions.Add(name, function);
+            return function;
+        }
+
         public void Dispose()
         {
             IntPtr current = module;
