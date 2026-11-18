@@ -118,6 +118,8 @@ namespace TensorSharp
         public static Tensor Frac(Tensor result, Tensor src) { return (Tensor)OpRegistry.Invoke("frac", result, src)!; }
 
         public static Tensor Cos(Tensor result, Tensor src) { return (Tensor)OpRegistry.Invoke("cos", result, src)!; }
+        public static Tensor Sqrt(Tensor result, Tensor src) { return (Tensor)OpRegistry.Invoke("sqrt", result, src)!; }
+        public static Tensor GeluErf(Tensor result, Tensor src) { return (Tensor)OpRegistry.Invoke("gelu_erf", result, src)!; }
         public static Tensor Tan(Tensor result, Tensor src) { return (Tensor)OpRegistry.Invoke("tan", result, src)!; }
 
         public static Tensor Asin(Tensor result, Tensor src) { return (Tensor)OpRegistry.Invoke("asin", result, src)!; }

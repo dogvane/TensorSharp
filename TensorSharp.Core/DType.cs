@@ -31,6 +31,11 @@ namespace TensorSharp
         // Q8_0: no direct element access; reads/writes go through the native GGML
         // kernels (ggml_cpy F32<->Q4_0 and flash_attn_ext both handle Q4_0 K/V).
         Q4_0 = 6,
+        // Brain float (E8M7): fp32-range exponent with 8-bit truncated mantissa.
+        // 2 bytes/elem; used for resident bf16 weights multiplied by the CUDA
+        // bf16 GEMM (CUBLAS_COMPUTE_32F). Host access goes through raw-byte
+        // CopyToStorage/CopyFromStorage, not typed element accessors.
+        BFloat16 = 7,
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -47,6 +52,7 @@ namespace TensorSharp
             switch (value)
             {
                 case DType.Float16: return 2;
+                case DType.BFloat16: return 2;
                 case DType.Float32: return 4;
                 case DType.Float64: return 8;
                 case DType.Int32: return 4;

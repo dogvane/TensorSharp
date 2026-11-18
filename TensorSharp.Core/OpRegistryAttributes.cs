@@ -8,7 +8,9 @@
 // TensorSharp is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the BSD-3-Clause License for more details.
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
 
@@ -33,13 +35,40 @@ namespace TensorSharp
         {
             try
             {
-                return method.Invoke(instance, args);
+                // MethodInfo.Invoke costs ~10-20 us per call (argument boxing +
+                // runtime binding), which dominates small-op workloads such as
+                // token-by-token decode. Compile each registered method into a
+                // strongly-typed delegate once and call that instead.
+                var compiled = CompiledHandlers.GetOrAdd(method, CompileHandler);
+                return compiled(instance, args);
             }
             catch (TargetInvocationException ex) when (ex.InnerException != null)
             {
                 ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
                 throw;
             }
+        }
+
+        private static readonly ConcurrentDictionary<MethodInfo, Func<object?, object?[], object?>> CompiledHandlers
+            = new();
+
+        private static Func<object?, object?[], object?> CompileHandler(MethodInfo method)
+        {
+            var instParam = Expression.Parameter(typeof(object), "inst");
+            var argsParam = Expression.Parameter(typeof(object?[]), "args");
+            var parameters = method.GetParameters();
+            var converted = new Expression[parameters.Length];
+            for (int i = 0; i < parameters.Length; i++)
+                converted[i] = Expression.Convert(
+                    Expression.ArrayIndex(argsParam, Expression.Constant(i)),
+                    parameters[i].ParameterType);
+            Expression call = method.IsStatic
+                ? Expression.Call(method, converted)
+                : Expression.Call(Expression.Convert(instParam, method.DeclaringType!), method, converted);
+            Expression body = method.ReturnType == typeof(void)
+                ? Expression.Block(call, Expression.Constant(null, typeof(object)))
+                : Expression.Convert(call, typeof(object));
+            return Expression.Lambda<Func<object?, object?[], object?>>(body, instParam, argsParam).Compile();
         }
 
         public abstract void DoRegister(object instance, MethodInfo method, IEnumerable<OpConstraint> paramConstraints);
