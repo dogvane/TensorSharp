@@ -2654,6 +2654,7 @@ namespace tsg
         case UnaryOpCode::Sign:    return ggml_sgn(ctx, src);
         case UnaryOpCode::GELU:    return ggml_gelu(ctx, src);
         case UnaryOpCode::GELUErf: return ggml_gelu_erf(ctx, src);
+        case UnaryOpCode::Cos:     return ggml_cos(ctx, src);
         default:
             set_last_error("Unsupported unary ggml op code.");
             return nullptr;

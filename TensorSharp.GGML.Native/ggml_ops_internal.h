@@ -143,7 +143,7 @@ namespace tsg
     {
         Neg = 1, Exp = 2, Log = 3, Sqrt = 4, Relu = 5,
         Sigmoid = 6, Tanh = 7, SiLU = 8, Step = 9,
-        Abs = 10, Sign = 11, GELU = 12, GELUErf = 13,
+        Abs = 10, Sign = 11, GELU = 12, GELUErf = 13, Cos = 14,
     };
 
     enum class FusedActMulOpCode : int

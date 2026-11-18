@@ -1224,6 +1224,7 @@ internal enum GgmlUnaryOp
     Sign = 11,
     GELU = 12,
     GELUErf = 13,
+    Cos = 14,
 }
 
 internal enum GgmlFusedActMulOp

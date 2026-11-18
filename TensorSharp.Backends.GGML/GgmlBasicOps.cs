@@ -4445,6 +4445,12 @@ namespace TensorSharp.GGML
         [RegisterOpStorageType("log", typeof(GgmlStorage))]
         public static Tensor Log(Tensor result, Tensor src) => ExecuteUnary(result, src, GgmlUnaryOp.Log, "log");
 
+        [RegisterOpStorageType("sqrt", typeof(GgmlStorage))]
+        public static Tensor Sqrt(Tensor result, Tensor src) => ExecuteUnary(result, src, GgmlUnaryOp.Sqrt, "sqrt");
+
+        [RegisterOpStorageType("cos", typeof(GgmlStorage))]
+        public static Tensor Cos(Tensor result, Tensor src) => ExecuteUnary(result, src, GgmlUnaryOp.Cos, "cos");
+
         [RegisterOpStorageType("relu", typeof(GgmlStorage))]
         public static Tensor Relu(Tensor result, Tensor src) => ExecuteUnary(result, src, GgmlUnaryOp.Relu, "relu");
 
@@ -4462,6 +4468,9 @@ namespace TensorSharp.GGML
 
         /// <summary>GELU with erf, as trained by Qwen3-VL's vision tower.</summary>
         public static Tensor GELUErf(Tensor result, Tensor src) => ExecuteUnary(result, src, GgmlUnaryOp.GELUErf, "GELU(erf)");
+
+        [RegisterOpStorageType("gelu_erf", typeof(GgmlStorage))]
+        public static Tensor GeluErf(Tensor result, Tensor src) => ExecuteUnary(result, src, GgmlUnaryOp.GELUErf, "gelu_erf");
 
         [RegisterOpStorageType("clamp", typeof(GgmlStorage))]
         public static Tensor Clamp(Tensor result, Tensor src, float minimum, float maximum)

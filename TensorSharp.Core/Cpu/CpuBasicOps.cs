@@ -408,6 +408,22 @@ namespace TensorSharp.Cpu
             return writeTarget;
         }
 
+        [RegisterOpStorageType("gelu_erf", typeof(CpuStorage))]
+        public Tensor GeluErf(Tensor result, Tensor src)
+        {
+            Tensor writeTarget = TensorResultBuilder.GetWriteTarget(result, src, false, src.Sizes);
+            TensorApplyCPU.GeluErf(writeTarget, src);
+            return writeTarget;
+        }
+
+        [RegisterOpStorageType("sqrt", typeof(CpuStorage))]
+        public Tensor Sqrt(Tensor result, Tensor src)
+        {
+            Tensor writeTarget = TensorResultBuilder.GetWriteTarget(result, src, false, src.Sizes);
+            TensorApplyCPU.Sqrt(writeTarget, src);
+            return writeTarget;
+        }
+
         [RegisterOpStorageType("GELUMul", typeof(CpuStorage))]
         public Tensor GELUMul(Tensor result, Tensor gate, Tensor up)
         {
