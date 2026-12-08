@@ -1,0 +1,60 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Face swap for TensorSharp.Server.Host as an ASP.NET Core hosting startup. Nothing in
+       TensorSharp is changed for it: the extension attaches to the unmodified host process
+       (README.md). -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <OutputPath>bin\</OutputPath>
+    <IsPackable>false</IsPackable>
+    <Description>Qwen-Image-2.1 face swap (BFS head-swap LoRA presets) as a hosting-startup extension of TensorSharp.Server.Host.</Description>
+    <RootNamespace>TensorSharp.FaceSwap</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <InternalsVisibleTo Include="TensorSharp.FaceSwap.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\TensorSharp.Chat\TensorSharp.Chat.csproj" />
+    <ProjectReference Include="..\..\TensorSharp.Server\TensorSharp.Server.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The BFS plug-in manifests are this extension's, not TensorSharp's config/lora (whose
+         files TensorAgent's catalog test expects to be offered by the app), so they travel with
+         the extension: face-swap\lora beside its assembly. -->
+    <None Include="lora\*.json" Link="face-swap\lora\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <!-- The stock host loads a hosting startup by assembly name, so the extension has to be a
+       drop-in of TensorSharp.Server.Host: its assembly and the deps.json the host's resolver
+       is pointed at. After the SDK's own copy to this project's output, never before it (the
+       order of two AfterTargets="Build" hooks is not guaranteed), and only when the host was
+       built (its binary is there). -->
+  <ItemGroup>
+    <FaceSwapManifest Include="lora\*.json" />
+  </ItemGroup>
+  <Target Name="DropIntoServerHost" AfterTargets="CopyFilesToOutputDirectory;Build">
+    <PropertyGroup>
+      <_faceSwapHostBin>$([MSBuild]::NormalizePath('$(MSBuildThisFileDirectory)', '../../TensorSharp.Server.Host/bin/'))</_faceSwapHostBin>
+    </PropertyGroup>
+    <Warning Condition="!Exists('$(_faceSwapHostBin)TensorSharp.Server.Host.dll')"
+             Text="TensorSharp.Server.Host is not built; TensorSharp.FaceSwap was not dropped into its bin folder. Build TensorSharp.Server.Host, then this project again." />
+    <ItemGroup Condition="Exists('$(_faceSwapHostBin)TensorSharp.Server.Host.dll')">
+      <_faceSwapDropIn Include="$(TargetPath)" />
+      <_faceSwapDropIn Include="$(TargetDir)$(TargetName).deps.json" />
+      <_faceSwapDropIn Include="$(TargetDir)$(TargetName).pdb" />
+    </ItemGroup>
+    <MakeDir Directories="$(_faceSwapHostBin)face-swap/lora" Condition="Exists('$(_faceSwapHostBin)TensorSharp.Server.Host.dll')" />
+    <Copy SourceFiles="@(_faceSwapDropIn)" DestinationFiles="@(_faceSwapDropIn->'$(_faceSwapHostBin)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" Condition="Exists('$(_faceSwapHostBin)TensorSharp.Server.Host.dll')" />
+    <Copy SourceFiles="@(FaceSwapManifest)" DestinationFiles="@(FaceSwapManifest->'$(_faceSwapHostBin)face-swap/lora/%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" Condition="Exists('$(_faceSwapHostBin)TensorSharp.Server.Host.dll')" />
+  </Target>
+
+</Project>

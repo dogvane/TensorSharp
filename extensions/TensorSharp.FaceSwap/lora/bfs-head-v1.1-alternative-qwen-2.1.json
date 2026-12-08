@@ -1,0 +1,22 @@
+{
+  // BFS Head V1.1 alternative for Qwen-Image-2.1: stronger expression transfer.
+  // Same workflow and prompt as bfs-head-v1.1; all 192 modules kept, the whole
+  // img_mlp path scaled to 35% of its trained magnitude. Pick this one when the
+  // source head has a strong expression; it trades a slightly larger head-pose
+  // error for more skin detail and better expression copy.
+  // Style plug-in: no sampling recipe; stacks with a step-distillation plug-in.
+  // Source: https://huggingface.co/Alissonerdx/BFS-Best-Face-Swap (MIT license,
+  // base model Qwen Research License). Strength 1.0 per the model card.
+  "type": "qwen-image-2.1-lora",
+  "variables": {
+    "root": "${TENSORSHARP_MODELS:-../../models}/qwen-image-2.1/loras"
+  },
+  "weights": {
+    "path": "${root}/bfs_head_v1.1_alternative_qwen_2.1.safetensors",
+    "urls": [
+      "https://huggingface.co/Alissonerdx/BFS-Best-Face-Swap/resolve/2209ae537ac5e883d6ec7db5b7bd6dccf1a0eba7/bfs_head_v1.1_alternative_qwen_2.1.safetensors"
+    ],
+    "sha256": "c5332bbc2f826856e7a09bce9740e97d39514b849368212e1f2c3c2c2d81c217"
+  },
+  "scale": 1.0
+}

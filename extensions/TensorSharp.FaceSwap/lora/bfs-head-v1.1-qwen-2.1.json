@@ -1,0 +1,32 @@
+{
+  // BFS Head V1.1 for Qwen-Image-2.1: head-swap LoRA (recommended version).
+  // Two-image edit: image 1 = target body/base, image 2 = head reference.
+  // Style plug-in: it carries no sampling recipe and keeps the checkpoint's own
+  // schedule; stack it with a step-distillation plug-in such as
+  // config/lora/qwen-image-2.1-pruna-8step.json for 8-step sampling.
+  // This manifest is the TensorSharp.FaceSwap extension's (extensions/TensorSharp.FaceSwap),
+  // not one of the engine's config/lora files; TensorSharp.Server.Host gets it through
+  // POST /api/face-swap. Weights download under TENSORSHARP_MODELS, or relative to this
+  // file when it is not set.
+  //
+  //   TensorSharp.Cli --config config/qwen-image-2.1.json \
+  //       --image target.png --image head.png \
+  //       --lora config/lora/qwen-image-2.1-pruna-8step.json \
+  //       --lora extensions/TensorSharp.FaceSwap/lora/bfs-head-v1.1-qwen-2.1.json \
+  //       --prompt "..." --keep-source-size
+  //
+  // Source: https://huggingface.co/Alissonerdx/BFS-Best-Face-Swap (MIT license,
+  // base model Qwen Research License). Strength 1.0 per the model card.
+  "type": "qwen-image-2.1-lora",
+  "variables": {
+    "root": "${TENSORSHARP_MODELS:-../../models}/qwen-image-2.1/loras"
+  },
+  "weights": {
+    "path": "${root}/bfs_head_v1.1_qwen_2.1.safetensors",
+    "urls": [
+      "https://huggingface.co/Alissonerdx/BFS-Best-Face-Swap/resolve/2209ae537ac5e883d6ec7db5b7bd6dccf1a0eba7/bfs_head_v1.1_qwen_2.1.safetensors"
+    ],
+    "sha256": "d1d748d5601077f3b6d05766f6823510e901970d916afa404a97e85dc92fa88e"
+  },
+  "scale": 1.0
+}

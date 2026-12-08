@@ -1,0 +1,22 @@
+{
+  // BFS Head V1 for Qwen-Image-2.1: the original head-swap release, kept for
+  // reproducibility. It transfers identity well but softens skin (pores,
+  // freckles and fine lines get smoothed); V1.1 reduces that softening and the
+  // V1.1 alternative keeps more skin detail with stronger expression transfer.
+  // Same workflow, prompt and strength 1.0 as the other two versions.
+  // Style plug-in: no sampling recipe; stacks with a step-distillation plug-in.
+  // Source: https://huggingface.co/Alissonerdx/BFS-Best-Face-Swap (MIT license,
+  // base model Qwen Research License).
+  "type": "qwen-image-2.1-lora",
+  "variables": {
+    "root": "${TENSORSHARP_MODELS:-../../models}/qwen-image-2.1/loras"
+  },
+  "weights": {
+    "path": "${root}/bfs_head_v1_qwen_2.1.safetensors",
+    "urls": [
+      "https://huggingface.co/Alissonerdx/BFS-Best-Face-Swap/resolve/2209ae537ac5e883d6ec7db5b7bd6dccf1a0eba7/bfs_head_v1_qwen_2.1.safetensors"
+    ],
+    "sha256": "facf18a8c4c2f62578c034fc4e7cbdb964c63fb2d678fe0d3d41677fba3d0606"
+  },
+  "scale": 1.0
+}
